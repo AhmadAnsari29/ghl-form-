@@ -1,0 +1,508 @@
+const express = require('express');
+const bodyParser = require('body-parser');
+const fs = require('fs');
+const nodemailer = require('nodemailer');
+const { v4: uuidv4 } = require('uuid'); // npm install uuid
+
+const app = express();
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+
+const PORT = process.env.PORT || 3000;
+const DB_FILE = './submissions.json';
+const BLOCKED_IPS_FILE = './blocked_ips.json';
+const CONFIG_FILE = './config.json';
+
+const MAX_SUBMISSIONS_PER_IP = 5; // Max allowed per IP
+const MAX_TOTAL_SUBMISSIONS = 2; // Max total submissions across all IPs
+const DELAY_MS = 5 * 60 * 1000; // 5 minutes
+
+// Email configuration
+const EMAIL_CONFIG = {
+  from: 'muhammadansari.pk02@gmail.com',
+  to: 'muhammadansari.pk12@gmail.com',
+  service: 'gmail',
+  auth: {
+    user: 'muhammadansari.pk02@gmail.com',
+    pass: 'akmv mmwj hchk ffxd' // Replace with your actual email password or app password
+  }
+};
+
+const transporter = nodemailer.createTransport({
+  service: EMAIL_CONFIG.service,
+  auth: EMAIL_CONFIG.auth
+});
+
+// Load/save submissions
+function loadSubmissions() {
+  if (!fs.existsSync(DB_FILE)) return [];
+  try { return JSON.parse(fs.readFileSync(DB_FILE)); } catch { return []; }
+}
+function saveSubmissions(submissions) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(submissions, null, 2));
+}
+
+// Load/save permanently blocked IPs
+function loadBlockedIps() {
+  if (!fs.existsSync(BLOCKED_IPS_FILE)) return [];
+  try { return JSON.parse(fs.readFileSync(BLOCKED_IPS_FILE)); } catch { return []; }
+}
+function saveBlockedIps(blockedIps) {
+  fs.writeFileSync(BLOCKED_IPS_FILE, JSON.stringify(blockedIps, null, 2));
+}
+
+// Load/save configuration (for blocking enable/disable)
+function loadConfig() {
+  if (!fs.existsSync(CONFIG_FILE)) {
+    return { blockingEnabled: false, emailSentAt100: false };
+  }
+  try { return JSON.parse(fs.readFileSync(CONFIG_FILE)); } catch { return { blockingEnabled: false, emailSentAt100: false }; }
+}
+function saveConfig(config) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+}
+
+// Send email notification
+async function sendEmailNotification(totalCount) {
+  const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
+  const blockedIps = loadBlockedIps();
+  const config = loadConfig();
+  
+  // Format blocked IPs for email
+  let blockedIpsHtml = '<p><strong>No IPs are currently blocked.</strong></p>';
+  
+  if (blockedIps.length > 0) {
+    blockedIpsHtml = `
+      <table style="width: 100%; border-collapse: collapse; margin: 15px 0;">
+        <thead>
+          <tr style="background-color: #f8f9fa;">
+            <th style="padding: 10px; border: 1px solid #dee2e6; text-align: left;">IP Address</th>
+            <th style="padding: 10px; border: 1px solid #dee2e6; text-align: left;">Blocked At</th>
+            <th style="padding: 10px; border: 1px solid #dee2e6; text-align: left;">Submissions</th>
+            <th style="padding: 10px; border: 1px solid #dee2e6; text-align: left;">Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+    `;
+    
+    blockedIps.forEach((blocked, index) => {
+      const ip = typeof blocked === 'string' ? blocked : blocked.ip;
+      const blockedAt = typeof blocked === 'object' && blocked.blockedAt 
+        ? new Date(blocked.blockedAt).toLocaleString() 
+        : 'Unknown';
+      const submissionCount = typeof blocked === 'object' && blocked.submissionCount 
+        ? blocked.submissionCount 
+        : 'N/A';
+      const reason = typeof blocked === 'object' && blocked.reason 
+        ? blocked.reason 
+        : 'Manual block';
+      
+      const rowColor = index % 2 === 0 ? '#ffffff' : '#f8f9fa';
+      blockedIpsHtml += `
+        <tr style="background-color: ${rowColor};">
+          <td style="padding: 8px; border: 1px solid #dee2e6;"><code style="background-color: #e9ecef; padding: 2px 6px; border-radius: 3px;">${ip}</code></td>
+          <td style="padding: 8px; border: 1px solid #dee2e6;">${blockedAt}</td>
+          <td style="padding: 8px; border: 1px solid #dee2e6; text-align: center;">${submissionCount}</td>
+          <td style="padding: 8px; border: 1px solid #dee2e6;">${reason}</td>
+        </tr>
+      `;
+    });
+    
+    blockedIpsHtml += `
+        </tbody>
+      </table>
+      <p><strong>Total Blocked IPs: ${blockedIps.length}</strong></p>
+    `;
+  }
+  
+  const mailOptions = {
+    from: EMAIL_CONFIG.from,
+    to: EMAIL_CONFIG.to,
+    subject: `⚠️ Form Submission Limit Reached: ${totalCount} Total Submissions`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 800px; margin: 0 auto;">
+        <h2 style="color: #dc3545;">🚨 Form Submission Limit Alert</h2>
+        
+        <div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
+          <p style="margin: 0;"><strong>⚠️ The total number of form submissions has reached <span style="color: #dc3545; font-size: 1.2em;">${totalCount}</span></strong></p>
+        </div>
+        
+        <div style="background-color: #f8f9fa; padding: 15px; border-radius: 5px; margin: 20px 0;">
+          <h3 style="margin-top: 0;">📊 Submission Statistics</h3>
+          <ul style="line-height: 1.8;">
+            <li><strong>Total Submissions:</strong> ${totalCount}</li>
+            <li><strong>Max Allowed:</strong> ${MAX_TOTAL_SUBMISSIONS}</li>
+            <li><strong>Blocking Status:</strong> <span style="color: ${config.blockingEnabled ? '#dc3545' : '#28a745'}; font-weight: bold;">${config.blockingEnabled ? 'ENABLED 🚫' : 'DISABLED ✅'}</span></li>
+            <li><strong>Blocked IPs:</strong> ${blockedIps.length}</li>
+          </ul>
+        </div>
+        
+        <div style="margin: 20px 0;">
+          <h3 style="margin-top: 0;">🚫 Blocked IP Addresses</h3>
+          ${blockedIpsHtml}
+        </div>
+        
+        <div style="background-color: #e7f3ff; padding: 15px; border-radius: 5px; margin: 20px 0;">
+          <h3 style="margin-top: 0;">⚙️ Control Actions</h3>
+          <p>You can enable or disable blocking of new submissions:</p>
+          <p style="margin: 15px 0;">
+            <a href="${baseUrl}/enable-blocking" style="background-color: #dc3545; color: white; padding: 12px 24px; text-decoration: none; border-radius: 5px; margin-right: 10px; display: inline-block; font-weight: bold;">
+              🚫 Enable Blocking
+            </a>
+            <a href="${baseUrl}/disable-blocking" style="background-color: #28a745; color: white; padding: 12px 24px; text-decoration: none; border-radius: 5px; display: inline-block; font-weight: bold;">
+              ✅ Disable Blocking
+            </a>
+          </p>
+        </div>
+        
+        <hr style="border: none; border-top: 1px solid #dee2e6; margin: 30px 0;">
+        
+        <p style="color: #6c757d; font-size: 0.9em;">
+          <small>This email was sent automatically when submissions reached ${MAX_TOTAL_SUBMISSIONS}.</small><br>
+          <small>Server Time: ${new Date().toLocaleString()}</small>
+        </p>
+      </div>
+    `
+  };
+
+  try {
+    await transporter.sendMail(mailOptions);
+    console.log(`📧 ✅ Email sent successfully to ${EMAIL_CONFIG.to}`);
+    console.log(`📧 📊 Email includes ${blockedIps.length} blocked IP(s)`);
+    console.log(`📧 📧 Subject: ${mailOptions.subject}`);
+    return true;
+  } catch (error) {
+    console.error(`📧 ❌ Email sending failed:`);
+    console.error(`📧 Error: ${error.message}`);
+    console.error(`📧 Stack: ${error.stack}`);
+    return false;
+  }
+}
+
+app.post('/ghl/form', async (req, res) => {
+  const formData = req.body;
+  const name = formData.full_name || formData.first_name || formData.name || formData.customData?.name || 'N/A';
+  const phone = formData.phone || formData.customData?.phone || 'N/A';
+  const email = formData.email || formData.customData?.email || 'N/A';
+  const ip = formData.ip || formData.attributionSource?.ip || formData.contact?.attributionSource?.ip || formData.customData?.IP || 'unknown';
+  const contactId = formData.contact_id || formData.id || 'N/A';
+
+  console.log("New form submission attempt:", { name, phone, email, ip, contactId });
+  
+  // Validate IP is not 'unknown' for rate limiting
+  if (ip === 'unknown') {
+    console.warn("⚠️ Warning: Could not extract IP address. Submission may bypass rate limiting.");
+  }
+
+  const submissions = loadSubmissions();
+  const blockedIps = loadBlockedIps();
+  const config = loadConfig();
+  const totalSubmissions = submissions.length;
+
+  // Check if total submissions blocking is enabled and limit reached
+  if (config.blockingEnabled && totalSubmissions >= MAX_TOTAL_SUBMISSIONS) {
+    console.log(`🚫 BLOCKED: Total submissions limit reached (${totalSubmissions}/${MAX_TOTAL_SUBMISSIONS}). Blocking is ENABLED.`);
+    return res.status(403).json({
+      error: "Submission limit reached",
+      message: `The maximum number of total submissions (${MAX_TOTAL_SUBMISSIONS}) has been reached. New submissions are currently blocked.`,
+      totalSubmissions: totalSubmissions,
+      maxAllowed: MAX_TOTAL_SUBMISSIONS,
+      blockingEnabled: true
+    });
+  }
+
+  // Block permanently blocked IPs (check both string and object formats)
+  const isBlocked = blockedIps.some(blocked => {
+    if (typeof blocked === 'string') return blocked === ip;
+    if (typeof blocked === 'object' && blocked.ip) return blocked.ip === ip;
+    return false;
+  });
+  
+  if (isBlocked) {
+    const blockedInfo = blockedIps.find(b => {
+      if (typeof b === 'string') return b === ip;
+      if (typeof b === 'object' && b.ip) return b.ip === ip;
+      return false;
+    });
+    
+    console.log(`🚫 ==========================================`);
+    console.log(`🚫 BLOCKED IP ATTEMPT: ${ip}`);
+    console.log(`🚫 This IP is permanently blocked`);
+    if (typeof blockedInfo === 'object') {
+      console.log(`🚫 Blocked At: ${blockedInfo.blockedAt ? new Date(blockedInfo.blockedAt).toLocaleString() : 'Unknown'}`);
+      console.log(`🚫 Submission Count: ${blockedInfo.submissionCount || 'N/A'}`);
+      console.log(`🚫 Reason: ${blockedInfo.reason || 'Manual block'}`);
+    }
+    console.log(`🚫 Submission rejected`);
+    console.log(`🚫 ==========================================`);
+    
+    return res.status(403).json({
+      error: "IP Blocked",
+      message: "This IP address has been permanently blocked from submitting forms.",
+      blocked: true,
+      details: typeof blockedInfo === 'object' ? blockedInfo : null
+    });
+  }
+
+  const ipSubmissions = submissions.filter(s => {
+    const submissionIp = s.ip || s.attributionSource?.ip || s.customData?.IP || 'unknown';
+    return submissionIp === ip && submissionIp !== 'unknown';
+  });
+  const totalIpCount = ipSubmissions.length;
+
+  console.log(`IP ${ip} - Current submission count: ${totalIpCount}/${MAX_SUBMISSIONS_PER_IP}`);
+
+  // Block if IP already has MAX_SUBMISSIONS_PER_IP submissions
+  if (totalIpCount >= MAX_SUBMISSIONS_PER_IP) {
+    // Ensure IP is in blocked list (check if already blocked)
+    const alreadyBlocked = blockedIps.some(b => {
+      if (typeof b === 'string') return b === ip;
+      if (typeof b === 'object' && b.ip) return b.ip === ip;
+      return false;
+    });
+    
+    if (!alreadyBlocked && ip !== 'unknown') {
+      const blockedInfo = {
+        ip: ip,
+        blockedAt: new Date().toISOString(),
+        submissionCount: totalIpCount,
+        reason: `Reached maximum submissions limit (${MAX_SUBMISSIONS_PER_IP})`
+      };
+      blockedIps.push(blockedInfo);
+      saveBlockedIps(blockedIps);
+      console.log(`🚫 ==========================================`);
+      console.log(`🚫 IP BLOCKED: ${ip}`);
+      console.log(`🚫 Reason: Reached maximum submissions limit (${MAX_SUBMISSIONS_PER_IP})`);
+      console.log(`🚫 Submission Count: ${totalIpCount}`);
+      console.log(`🚫 Blocked At: ${new Date().toLocaleString()}`);
+      console.log(`🚫 Saved to: ${BLOCKED_IPS_FILE}`);
+      console.log(`🚫 ==========================================`);
+    }
+    
+    console.log(`❌ BLOCKED: IP ${ip} already has ${totalIpCount} submissions (max: ${MAX_SUBMISSIONS_PER_IP}). Rejecting submission.`);
+    return res.status(403).json({ 
+      error: "Maximum submissions reached", 
+      message: `You have reached the maximum number of submissions (${MAX_SUBMISSIONS_PER_IP}). This IP has been blocked.`,
+      currentCount: totalIpCount,
+      maxAllowed: MAX_SUBMISSIONS_PER_IP,
+      blocked: true
+    });
+  }
+
+  // 5-minute delay check - enforce wait time between ALL submissions from same IP
+  if (ipSubmissions.length > 0 && ip !== 'unknown') {
+    // Sort by timestamp descending to get the most recent submission
+    const sortedSubmissions = [...ipSubmissions].sort((a, b) => {
+      const timeA = a.timestamp || 0;
+      const timeB = b.timestamp || 0;
+      return timeB - timeA;
+    });
+    
+    const lastSubmission = sortedSubmissions[0];
+     
+    if (lastSubmission && lastSubmission.timestamp) {
+      const currentTime = Date.now();
+      const lastSubmissionTime = lastSubmission.timestamp;
+      const timeSinceLastSubmission = currentTime - lastSubmissionTime;
+      
+      // Strict 5-minute delay enforcement
+      if (timeSinceLastSubmission < DELAY_MS) {
+        const remainingMs = DELAY_MS - timeSinceLastSubmission;
+        const remainingSeconds = Math.ceil(remainingMs / 1000);
+        const remainingMinutes = Math.floor(remainingSeconds / 60);
+        const remainingSecs = remainingSeconds % 60;
+        
+        const timeAgo = Math.floor(timeSinceLastSubmission / 1000);
+        const lastSubmissionDate = new Date(lastSubmissionTime).toLocaleString();
+        
+        console.log(`⏱️ DELAY CHECK FAILED: IP ${ip} submitted ${timeAgo}s ago (${lastSubmissionDate}). Must wait ${remainingMinutes}m ${remainingSecs}s more.`);
+        
+        return res.status(429).json({
+          error: "Submission too soon",
+          message: `Please wait ${remainingMinutes} minute(s) and ${remainingSecs} second(s) before submitting again.`,
+          timeRemaining: {
+            minutes: remainingMinutes,
+            seconds: remainingSecs,
+            totalSeconds: remainingSeconds
+          },
+          lastSubmissionTime: new Date(lastSubmissionTime).toISOString(),
+          nextAllowedTime: new Date(currentTime + remainingMs).toISOString()
+        });
+      } else {
+        const waitedSeconds = Math.floor(timeSinceLastSubmission / 1000);
+        const waitedMinutes = Math.floor(waitedSeconds / 60);
+        console.log(`✅ DELAY CHECK PASSED: IP ${ip} waited ${waitedMinutes}m ${waitedSeconds % 60}s since last submission.`);
+      }
+    } else {
+      console.warn(`⚠️ Warning: Last submission from IP ${ip} has no timestamp. Allowing submission.`);
+    }
+  } else if (ip === 'unknown') {
+    console.warn(`⚠️ Warning: IP is 'unknown'. Delay check skipped.`);
+  } else {
+    console.log(`✅ First submission from IP ${ip} - no delay required.`);
+  }
+
+  // Accept the form
+  const newSubmission = {
+    id: uuidv4(),
+    ...formData,
+    name,
+    phone,
+    email,
+    ip,
+    contactId,
+    timestamp: Date.now(),
+    status: 'approved',
+  };
+
+  submissions.push(newSubmission);
+  saveSubmissions(submissions);
+
+  const newCount = submissions.filter(s => {
+    const submissionIp = s.ip || s.attributionSource?.ip || s.customData?.IP || 'unknown';
+    return submissionIp === ip && submissionIp !== 'unknown';
+  }).length;
+  
+  const newTotalCount = submissions.length;
+  
+  console.log(`✅ Submission approved for IP ${ip}. Total submissions for this IP: ${newCount}/${MAX_SUBMISSIONS_PER_IP}`);
+  console.log(`📊 Total submissions across all IPs: ${newTotalCount}/${MAX_TOTAL_SUBMISSIONS}`);
+  
+  // Check if total submissions reached 100 - send email notification
+  if (newTotalCount >= MAX_TOTAL_SUBMISSIONS) {
+    const updatedConfig = loadConfig();
+    if (!updatedConfig.emailSentAt100) {
+      console.log(`📧 ==========================================`);
+      console.log(`📧 EMAIL NOTIFICATION TRIGGERED`);
+      console.log(`📧 Total Submissions: ${newTotalCount}/${MAX_TOTAL_SUBMISSIONS}`);
+      console.log(`📧 Recipient: ${EMAIL_CONFIG.to}`);
+      console.log(`📧 Sending email with blocked IP details...`);
+      const emailSent = await sendEmailNotification(newTotalCount);
+      if (emailSent) {
+        console.log(`📧 ✅ Email sent successfully`);
+        updatedConfig.emailSentAt100 = true;
+        saveConfig(updatedConfig);
+        console.log(`📧 Email sent flag saved to config`);
+      } else {
+        console.log(`📧 ❌ Failed to send email`);
+      }
+      console.log(`📧 ==========================================`);
+    } else {
+      console.log(`📧 Email already sent at 100 submissions. Skipping.`);
+    }
+  }
+  
+  // Check if IP reached max submissions after this submission - block it
+  if (newCount >= MAX_SUBMISSIONS_PER_IP && ip !== 'unknown') {
+    const updatedBlockedIps = loadBlockedIps();
+    const alreadyBlocked = updatedBlockedIps.some(b => {
+      if (typeof b === 'string') return b === ip;
+      if (typeof b === 'object' && b.ip) return b.ip === ip;
+      return false;
+    });
+    
+    if (!alreadyBlocked) {
+      const blockedInfo = {
+        ip: ip,
+        blockedAt: new Date().toISOString(),
+        submissionCount: newCount,
+        reason: `Reached maximum submissions limit (${MAX_SUBMISSIONS_PER_IP})`
+      };
+      updatedBlockedIps.push(blockedInfo);
+      saveBlockedIps(updatedBlockedIps);
+      console.log(`🚫 ==========================================`);
+      console.log(`🚫 IP BLOCKED AFTER SUBMISSION: ${ip}`);
+      console.log(`🚫 Reason: Reached maximum submissions limit (${MAX_SUBMISSIONS_PER_IP})`);
+      console.log(`🚫 Submission Count: ${newCount}`);
+      console.log(`🚫 Blocked At: ${new Date().toLocaleString()}`);
+      console.log(`🚫 Saved to: ${BLOCKED_IPS_FILE}`);
+      console.log(`🚫 Total Blocked IPs: ${updatedBlockedIps.length}`);
+      console.log(`🚫 ==========================================`);
+    } else {
+      console.log(`🚫 IP ${ip} is already in blocked list. Skipping.`);
+    }
+  }
+  
+  res.send("Form received and approved!");
+});
+
+// Endpoint to enable blocking when total submissions >= 100
+app.get('/enable-blocking', (req, res) => {
+  const config = loadConfig();
+  const submissions = loadSubmissions();
+  const totalCount = submissions.length;
+  
+  config.blockingEnabled = true;
+  saveConfig(config);
+  
+  console.log(`🔒 Blocking ENABLED. Total submissions: ${totalCount}`);
+  
+  res.send(`
+    <html>
+      <head><title>Blocking Enabled</title></head>
+      <body style="font-family: Arial, sans-serif; padding: 20px; text-align: center;">
+        <h1 style="color: #dc3545;">🚫 Blocking Enabled</h1>
+        <p>New form submissions are now <strong>BLOCKED</strong>.</p>
+        <p>Total submissions: <strong>${totalCount}</strong></p>
+        <p>
+          <a href="/disable-blocking" style="background-color: #28a745; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;">
+            ✅ Disable Blocking
+          </a>
+        </p>
+        <p><small>Status updated at: ${new Date().toLocaleString()}</small></p>
+      </body>
+    </html>
+  `);
+});
+
+// Endpoint to disable blocking
+app.get('/disable-blocking', (req, res) => {
+  const config = loadConfig();
+  const submissions = loadSubmissions();
+  const totalCount = submissions.length;
+  
+  config.blockingEnabled = false;
+  saveConfig(config);
+  
+  console.log(`🔓 Blocking DISABLED. Total submissions: ${totalCount}`);
+  
+  res.send(`
+    <html>
+      <head><title>Blocking Disabled</title></head>
+      <body style="font-family: Arial, sans-serif; padding: 20px; text-align: center;">
+        <h1 style="color: #28a745;">✅ Blocking Disabled</h1>
+        <p>New form submissions are now <strong>ALLOWED</strong>.</p>
+        <p>Total submissions: <strong>${totalCount}</strong></p>
+        <p>
+          <a href="/enable-blocking" style="background-color: #dc3545; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;">
+            🚫 Enable Blocking
+          </a>
+        </p>
+        <p><small>Status updated at: ${new Date().toLocaleString()}</small></p>
+      </body>
+    </html>
+  `);
+});
+
+// Endpoint to check current status
+app.get('/status', (req, res) => {
+  const config = loadConfig();
+  const submissions = loadSubmissions();
+  const blockedIps = loadBlockedIps();
+  const totalCount = submissions.length;
+  
+  res.json({
+    blockingEnabled: config.blockingEnabled,
+    totalSubmissions: totalCount,
+    maxTotalSubmissions: MAX_TOTAL_SUBMISSIONS,
+    blockedIPsCount: blockedIps.length,
+    emailSentAt100: config.emailSentAt100 || false
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+  console.log(`📧 Email notifications: ${EMAIL_CONFIG.to}`);
+  console.log(`📊 Max total submissions: ${MAX_TOTAL_SUBMISSIONS}`);
+  console.log(`🔒 Blocking status: ${loadConfig().blockingEnabled ? 'ENABLED' : 'DISABLED'}`);
+});
